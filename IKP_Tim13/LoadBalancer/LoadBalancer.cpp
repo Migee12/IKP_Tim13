@@ -39,7 +39,10 @@ namespace
             }
         }
 
-        SOCKET Get() const noexcept { return socket_; }
+        SOCKET Get() const noexcept
+        {
+            return socket_;
+        }
 
     private:
         SOCKET socket_;
@@ -53,12 +56,24 @@ namespace
         bool done = false;
     };
 
+    struct WorkerState
+    {
+        bool connected = true;
+        ikp::FifoQueue<std::shared_ptr<Job>> retrievals;
+    };
+
+    struct ImageOwner
+    {
+        bool pending = true;
+        std::weak_ptr<WorkerState> worker;
+    };
+
     struct ServerState
     {
         ikp::WinsockSession winsock;
         std::mutex mutex;
-        ikp::IdTable<SOCKET> workers;
-        ikp::IdTable<std::uint32_t> imageOwners;
+        ikp::IdTable<std::shared_ptr<WorkerState>> workers;
+        ikp::IdTable<ImageOwner> imageOwners;
         ikp::FifoQueue<std::shared_ptr<Job>> jobs;
     };
 
@@ -99,52 +114,73 @@ namespace
             Remove("disconnected");
         }
 
-        bool Register(SOCKET socket)
+        bool Register()
         {
-            std::lock_guard<std::mutex> lock(server_.mutex);
-            active_ = server_.workers.Insert(id_, socket);
+            auto worker = std::make_shared<WorkerState>();
 
-            if (active_)
+            std::lock_guard<std::mutex> lock(server_.mutex);
+            if (!server_.workers.Insert(id_, worker))
             {
-                std::cout << "Worker " << id_ << " registered, active workers: "
-                    << server_.workers.Size() << '\n';
+                return false;
             }
 
-            return active_;
+            worker_ = std::move(worker);
+
+            std::cout << "Worker " << id_ << " registered, active workers: "
+                << server_.workers.Size() << '\n';
+            return true;
+        }
+
+        const std::shared_ptr<WorkerState>& State() const noexcept
+        {
+            return worker_;
         }
 
         void Remove(const char* reason)
         {
-            if (!active_)
+            if (!worker_)
             {
                 return;
             }
 
             std::lock_guard<std::mutex> lock(server_.mutex);
-            server_.workers.Erase(id_);
-            active_ = false;
 
-            std::cout << "Worker " << id_ << ' ' << reason << ", active workers: "
-                << server_.workers.Size() << '\n';
+            worker_->connected = false;
+            server_.workers.Erase(id_);
+
+            std::shared_ptr<Job> job;
+            while (worker_->retrievals.TryPop(job))
+            {
+                CompleteJob(*job, MakeResponse(
+                    job->assignment.header,
+                    ikp::MessageType::ImageResponse,
+                    ikp::Status::WorkerUnavailable));
+            }
 
             if (server_.workers.Size() == 0)
             {
-                std::shared_ptr<Job> job;
                 while (server_.jobs.TryPop(job))
                 {
                     const auto& request = job->assignment.header;
                     server_.imageOwners.Erase(request.entityId);
-                    CompleteJob(*job, MakeResponse(request,
+
+                    CompleteJob(*job, MakeResponse(
+                        request,
                         ikp::MessageType::ImageResponse,
                         ikp::Status::WorkerUnavailable));
                 }
             }
+
+            worker_.reset();
+
+            std::cout << "Worker " << id_ << ' ' << reason
+                << ", active workers: " << server_.workers.Size() << '\n';
         }
 
     private:
         ServerState& server_;
         std::uint32_t id_;
-        bool active_ = false;
+        std::shared_ptr<WorkerState> worker_;
     };
 
     void LogSocketError(const char* operation)
@@ -183,6 +219,7 @@ namespace
         fd_set readable;
         FD_ZERO(&readable);
         FD_SET(socket, &readable);
+
         return select(0, &readable, nullptr, nullptr, timeout);
     }
 
@@ -202,7 +239,9 @@ namespace
         return valid ? ikp::Status::Ok : ikp::Status::InvalidCredentials;
     }
 
-    ikp::Message QueueGeneration(ServerState& server, const ikp::MessageHeader& request)
+    ikp::Message QueueGeneration(
+        ServerState& server,
+        const ikp::MessageHeader& request)
     {
         auto job = std::make_shared<Job>();
         job->assignment.header = request;
@@ -216,12 +255,21 @@ namespace
                 ikp::Status::WorkerUnavailable);
         }
 
-        // Worker IDs are positive. Zero reserves the image ID until completion.
-        if (!server.imageOwners.Insert(request.entityId, 0))
+        const auto* existing = server.imageOwners.Find(request.entityId);
+        if (existing != nullptr)
         {
-            return MakeResponse(request, ikp::MessageType::ImageResponse,
-                ikp::Status::DuplicateId);
+            const auto worker = existing->worker.lock();
+
+            if (existing->pending || (worker && worker->connected))
+            {
+                return MakeResponse(request, ikp::MessageType::ImageResponse,
+                    ikp::Status::DuplicateId);
+            }
+
+            server.imageOwners.Erase(request.entityId);
         }
+
+        server.imageOwners.Insert(request.entityId, ImageOwner{});
 
         try
         {
@@ -237,7 +285,46 @@ namespace
         return std::move(job->response);
     }
 
-    void HandleClient(SOCKET socket, const ikp::Message& login, ServerState& server)
+    ikp::Message QueueRetrieval(
+        ServerState& server,
+        const ikp::MessageHeader& request)
+    {
+        auto job = std::make_shared<Job>();
+        job->assignment.header = request;
+        job->assignment.header.type = ikp::MessageType::AssignRetrieve;
+
+        std::unique_lock<std::mutex> lock(server.mutex);
+        const auto* owner = server.imageOwners.Find(request.entityId);
+
+        if (owner == nullptr)
+        {
+            return MakeResponse(request, ikp::MessageType::ImageResponse,
+                ikp::Status::NotFound);
+        }
+
+        if (owner->pending)
+        {
+            return MakeResponse(request, ikp::MessageType::ImageResponse,
+                ikp::Status::WorkerUnavailable);
+        }
+
+        const auto worker = owner->worker.lock();
+        if (!worker || !worker->connected)
+        {
+            server.imageOwners.Erase(request.entityId);
+            return MakeResponse(request, ikp::MessageType::ImageResponse,
+                ikp::Status::NotFound);
+        }
+
+        worker->retrievals.Push(job);
+        job->completed.wait(lock, [&job] { return job->done; });
+        return std::move(job->response);
+    }
+
+    void HandleClient(
+        SOCKET socket,
+        const ikp::Message& login,
+        ServerState& server)
     {
         const auto status = CheckLogin(login);
 
@@ -255,18 +342,24 @@ namespace
                 return;
             }
 
-            if (request.header.type != ikp::MessageType::Generate)
-            {
-                if (!SendResponse(socket, request.header,
-                    ikp::MessageType::ImageResponse, ikp::Status::InvalidRequest))
-                {
-                    return;
-                }
+            ikp::Message response;
 
-                continue;
+            switch (request.header.type)
+            {
+            case ikp::MessageType::Generate:
+                response = QueueGeneration(server, request.header);
+                break;
+
+            case ikp::MessageType::Retrieve:
+                response = QueueRetrieval(server, request.header);
+                break;
+
+            default:
+                response = MakeResponse(request.header,
+                    ikp::MessageType::ImageResponse, ikp::Status::InvalidRequest);
+                break;
             }
 
-            auto response = QueueGeneration(server, request.header);
             if (ikp::SendFrame(socket, response) != ikp::IoResult::Ok)
             {
                 return;
@@ -275,30 +368,55 @@ namespace
     }
 
     bool ExecuteJob(
-        SOCKET socket, ServerState& server, std::uint32_t workerId, Job& job)
+        SOCKET socket,
+        ServerState& server,
+        std::uint32_t workerId,
+        WorkerRegistration& registration,
+        Job& job)
     {
         const auto& assignment = job.assignment.header;
+        const bool generating = assignment.type == ikp::MessageType::AssignGenerate;
         ikp::Message result;
 
         const bool received =
             ikp::SendFrame(socket, job.assignment) == ikp::IoResult::Ok &&
             ikp::ReceiveFrame(socket, result) == ikp::IoResult::Ok;
 
+        const bool unregistering = received &&
+            result.header.type == ikp::MessageType::UnregisterWorker &&
+            result.header.entityId == workerId;
+
+        if (unregistering)
+        {
+            registration.Remove("unregistered");
+            SendResponse(socket, result.header,
+                ikp::MessageType::WorkerResponse, ikp::Status::Ok);
+        }
+
         const bool valid = received &&
             result.header.type == ikp::MessageType::WorkerResult &&
             result.header.requestId == assignment.requestId &&
             result.header.entityId == assignment.entityId &&
-            (result.header.status != ikp::Status::Ok ||
+            (!generating || result.header.status != ikp::Status::Ok ||
                 (result.header.width == assignment.width &&
                     result.header.height == assignment.height));
 
         std::lock_guard<std::mutex> lock(server.mutex);
 
-        if (valid && result.header.status == ikp::Status::Ok)
+        if (generating)
         {
-            *server.imageOwners.Find(assignment.entityId) = workerId;
+            if (valid && result.header.status == ikp::Status::Ok)
+            {
+                auto* owner = server.imageOwners.Find(assignment.entityId);
+                owner->worker = registration.State();
+                owner->pending = false;
+            }
+            else
+            {
+                server.imageOwners.Erase(assignment.entityId);
+            }
         }
-        else
+        else if (valid && result.header.status == ikp::Status::NotFound)
         {
             server.imageOwners.Erase(assignment.entityId);
         }
@@ -315,7 +433,10 @@ namespace
         return true;
     }
 
-    void HandleWorker(SOCKET socket, const ikp::Message& first, ServerState& server)
+    void HandleWorker(
+        SOCKET socket,
+        const ikp::Message& first,
+        ServerState& server)
     {
         const auto id = first.header.entityId;
         if (id == 0)
@@ -326,7 +447,7 @@ namespace
         }
 
         WorkerRegistration registration(server, id);
-        const auto status = registration.Register(socket)
+        const auto status = registration.Register()
             ? ikp::Status::Ok : ikp::Status::DuplicateId;
 
         if (!SendResponse(socket, first.header, ikp::MessageType::WorkerResponse, status) ||
@@ -339,8 +460,8 @@ namespace
         {
             timeval timeout{};
             timeout.tv_usec = 100000;
-            const int ready = WaitForInput(socket, &timeout);
 
+            const int ready = WaitForInput(socket, &timeout);
             if (ready == SOCKET_ERROR)
             {
                 return;
@@ -363,29 +484,40 @@ namespace
                     return;
                 }
 
-                SendResponse(socket, message.header,
-                    ikp::MessageType::WorkerResponse, ikp::Status::InvalidRequest);
+                if (!SendResponse(socket, message.header,
+                    ikp::MessageType::WorkerResponse, ikp::Status::InvalidRequest))
+                {
+                    return;
+                }
+
                 continue;
             }
 
             std::shared_ptr<Job> job;
             {
                 std::lock_guard<std::mutex> lock(server.mutex);
-                server.jobs.TryPop(job);
+
+                if (!registration.State()->retrievals.TryPop(job))
+                {
+                    server.jobs.TryPop(job);
+                }
             }
 
-            if (job && !ExecuteJob(socket, server, id, *job))
+            if (job && !ExecuteJob(socket, server, id, registration, *job))
             {
                 return;
             }
         }
     }
 
-    void HandleConnection(SocketHandle connection, std::shared_ptr<ServerState> server)
+    void HandleConnection(
+        SocketHandle connection,
+        std::shared_ptr<ServerState> server)
     {
         try
         {
             const auto socket = connection.Get();
+
             if (!SetTimeouts(socket))
             {
                 return;
