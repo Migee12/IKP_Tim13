@@ -1,6 +1,8 @@
 #include "../Common/Tcp.h"
+#include "../Common/FifoQueue.h"
 #include "../Common/IdTable.h"
 
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -14,20 +16,14 @@
 
 namespace
 {
-    constexpr char DemoUsername[] = "demo";
-    constexpr char DemoPassword[] = "demo";
-    constexpr DWORD RequestTimeoutMs = 5000;
+    constexpr DWORD IoTimeoutMs = 5000;
 
     class SocketHandle
     {
     public:
-        explicit SocketHandle(SOCKET socket) noexcept
-            : socket_(socket)
-        {
-        }
+        explicit SocketHandle(SOCKET socket) noexcept : socket_(socket) {}
 
-        SocketHandle(SocketHandle&& other) noexcept
-            : socket_(other.socket_)
+        SocketHandle(SocketHandle&& other) noexcept : socket_(other.socket_)
         {
             other.socket_ = INVALID_SOCKET;
         }
@@ -43,18 +39,18 @@ namespace
             }
         }
 
-        SOCKET Get() const noexcept
-        {
-            return socket_;
-        }
-
-        bool IsValid() const noexcept
-        {
-            return socket_ != INVALID_SOCKET;
-        }
+        SOCKET Get() const noexcept { return socket_; }
 
     private:
         SOCKET socket_;
+    };
+
+    struct Job
+    {
+        ikp::Message assignment;
+        ikp::Message response;
+        std::condition_variable completed;
+        bool done = false;
     };
 
     struct ServerState
@@ -62,14 +58,36 @@ namespace
         ikp::WinsockSession winsock;
         std::mutex mutex;
         ikp::IdTable<SOCKET> workers;
+        ikp::IdTable<std::uint32_t> imageOwners;
+        ikp::FifoQueue<std::shared_ptr<Job>> jobs;
     };
 
-    // Each successful registration is owned by its connection thread.
+    ikp::Message MakeResponse(
+        const ikp::MessageHeader& request,
+        ikp::MessageType type,
+        ikp::Status status)
+    {
+        ikp::Message response;
+        response.header.type = type;
+        response.header.requestId = request.requestId;
+        response.header.entityId = request.entityId;
+        response.header.status = status;
+        return response;
+    }
+
+    void CompleteJob(Job& job, ikp::Message response)
+    {
+        // The caller holds the server mutex.
+        job.response = std::move(response);
+        job.done = true;
+        job.completed.notify_one();
+    }
+
     class WorkerRegistration
     {
     public:
-        WorkerRegistration(ServerState& server, std::uint32_t workerId)
-            : server_(server), workerId_(workerId)
+        WorkerRegistration(ServerState& server, std::uint32_t id)
+            : server_(server), id_(id)
         {
         }
 
@@ -84,13 +102,12 @@ namespace
         bool Register(SOCKET socket)
         {
             std::lock_guard<std::mutex> lock(server_.mutex);
-            active_ = server_.workers.Insert(workerId_, socket);
+            active_ = server_.workers.Insert(id_, socket);
 
             if (active_)
             {
-                std::cout << "Worker " << workerId_ << " registered"
-                    << ", active workers: " << server_.workers.Size()
-                    << '\n';
+                std::cout << "Worker " << id_ << " registered, active workers: "
+                    << server_.workers.Size() << '\n';
             }
 
             return active_;
@@ -104,16 +121,29 @@ namespace
             }
 
             std::lock_guard<std::mutex> lock(server_.mutex);
-            server_.workers.Erase(workerId_);
+            server_.workers.Erase(id_);
             active_ = false;
 
-            std::cout << "Worker " << workerId_ << ' ' << reason
-                << ", active workers: " << server_.workers.Size() << '\n';
+            std::cout << "Worker " << id_ << ' ' << reason << ", active workers: "
+                << server_.workers.Size() << '\n';
+
+            if (server_.workers.Size() == 0)
+            {
+                std::shared_ptr<Job> job;
+                while (server_.jobs.TryPop(job))
+                {
+                    const auto& request = job->assignment.header;
+                    server_.imageOwners.Erase(request.entityId);
+                    CompleteJob(*job, MakeResponse(request,
+                        ikp::MessageType::ImageResponse,
+                        ikp::Status::WorkerUnavailable));
+                }
+            }
         }
 
     private:
         ServerState& server_;
-        std::uint32_t workerId_;
+        std::uint32_t id_;
         bool active_ = false;
     };
 
@@ -123,20 +153,15 @@ namespace
         std::cerr << operation << " failed. Winsock error: " << error << '\n';
     }
 
-    bool SetRequestTimeouts(SOCKET socket)
+    bool SetTimeouts(SOCKET socket)
     {
-        const auto* timeout = reinterpret_cast<const char*>(&RequestTimeoutMs);
-        const auto size = static_cast<int>(sizeof(RequestTimeoutMs));
+        const auto* value = reinterpret_cast<const char*>(&IoTimeoutMs);
+        const auto size = static_cast<int>(sizeof(IoTimeoutMs));
 
-        if (setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, timeout, size) == SOCKET_ERROR)
+        if (setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, value, size) == SOCKET_ERROR ||
+            setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, value, size) == SOCKET_ERROR)
         {
-            LogSocketError("setsockopt(SO_RCVTIMEO)");
-            return false;
-        }
-
-        if (setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, timeout, size) == SOCKET_ERROR)
-        {
-            LogSocketError("setsockopt(SO_SNDTIMEO)");
+            LogSocketError("setsockopt");
             return false;
         }
 
@@ -145,111 +170,211 @@ namespace
 
     bool SendResponse(
         SOCKET socket,
-        const ikp::Message& request,
+        const ikp::MessageHeader& request,
         ikp::MessageType type,
         ikp::Status status)
     {
-        ikp::Message response;
-        response.header.type = type;
-        response.header.requestId = request.header.requestId;
-        response.header.entityId = request.header.entityId;
-        response.header.status = status;
-
-        if (ikp::SendFrame(socket, response) != ikp::IoResult::Ok)
-        {
-            std::cerr << "Could not send response for request "
-                << request.header.requestId << '\n';
-            return false;
-        }
-
-        return true;
+        const auto response = MakeResponse(request, type, status);
+        return ikp::SendFrame(socket, response) == ikp::IoResult::Ok;
     }
 
-    void HandleLogin(SOCKET socket, const ikp::Message& request)
-    {
-        char username[ikp::MaxCredentialBytes + 1]{};
-        char password[ikp::MaxCredentialBytes + 1]{};
-
-        auto status = ikp::Status::InvalidRequest;
-
-        if (ikp::ReadLogin(request, username, password))
-        {
-            const bool validCredentials =
-                std::strcmp(username, DemoUsername) == 0 &&
-                std::strcmp(password, DemoPassword) == 0;
-
-            status = validCredentials
-                ? ikp::Status::Ok
-                : ikp::Status::InvalidCredentials;
-        }
-
-        if (SendResponse(socket, request, ikp::MessageType::LoginResponse, status))
-        {
-            std::cout << "Login request " << request.header.requestId
-                << ", status " << static_cast<unsigned>(status) << '\n';
-        }
-    }
-
-    bool WaitForWorkerFrame(SOCKET socket)
+    int WaitForInput(SOCKET socket, timeval* timeout)
     {
         fd_set readable;
         FD_ZERO(&readable);
         FD_SET(socket, &readable);
-
-        // Idle workers may wait indefinitely. ReceiveFrame applies the
-        // socket timeout once a frame starts arriving.
-        if (select(0, &readable, nullptr, nullptr, nullptr) == SOCKET_ERROR)
-        {
-            LogSocketError("select");
-            return false;
-        }
-
-        return true;
+        return select(0, &readable, nullptr, nullptr, timeout);
     }
 
-    void HandleWorkerConnection(
-        SOCKET socket, const ikp::Message& firstRequest, ServerState& server)
+    ikp::Status CheckLogin(const ikp::Message& request)
     {
-        const auto workerId = firstRequest.header.entityId;
-        WorkerRegistration registration(server, workerId);
+        char username[ikp::MaxCredentialBytes + 1]{};
+        char password[ikp::MaxCredentialBytes + 1]{};
 
-        const auto status = registration.Register(socket)
-            ? ikp::Status::Ok
-            : ikp::Status::DuplicateId;
+        if (!ikp::ReadLogin(request, username, password))
+        {
+            return ikp::Status::InvalidRequest;
+        }
 
-        if (!SendResponse(socket, firstRequest, ikp::MessageType::WorkerResponse, status) ||
+        const bool valid = std::strcmp(username, "demo") == 0 &&
+            std::strcmp(password, "demo") == 0;
+
+        return valid ? ikp::Status::Ok : ikp::Status::InvalidCredentials;
+    }
+
+    ikp::Message QueueGeneration(ServerState& server, const ikp::MessageHeader& request)
+    {
+        auto job = std::make_shared<Job>();
+        job->assignment.header = request;
+        job->assignment.header.type = ikp::MessageType::AssignGenerate;
+
+        std::unique_lock<std::mutex> lock(server.mutex);
+
+        if (server.workers.Size() == 0)
+        {
+            return MakeResponse(request, ikp::MessageType::ImageResponse,
+                ikp::Status::WorkerUnavailable);
+        }
+
+        // Worker IDs are positive. Zero reserves the image ID until completion.
+        if (!server.imageOwners.Insert(request.entityId, 0))
+        {
+            return MakeResponse(request, ikp::MessageType::ImageResponse,
+                ikp::Status::DuplicateId);
+        }
+
+        try
+        {
+            server.jobs.Push(job);
+        }
+        catch (...)
+        {
+            server.imageOwners.Erase(request.entityId);
+            throw;
+        }
+
+        job->completed.wait(lock, [&job] { return job->done; });
+        return std::move(job->response);
+    }
+
+    void HandleClient(SOCKET socket, const ikp::Message& login, ServerState& server)
+    {
+        const auto status = CheckLogin(login);
+
+        if (!SendResponse(socket, login.header, ikp::MessageType::LoginResponse, status) ||
             status != ikp::Status::Ok)
         {
             return;
         }
 
-        while (WaitForWorkerFrame(socket))
+        while (WaitForInput(socket, nullptr) > 0)
         {
             ikp::Message request;
-            const auto received = ikp::ReceiveFrame(socket, request);
-
-            if (received == ikp::IoResult::Closed)
+            if (ikp::ReceiveFrame(socket, request) != ikp::IoResult::Ok)
             {
                 return;
             }
 
-            if (received != ikp::IoResult::Ok)
+            if (request.header.type != ikp::MessageType::Generate)
             {
-                std::cerr << "Could not receive a complete worker frame.\n";
+                if (!SendResponse(socket, request.header,
+                    ikp::MessageType::ImageResponse, ikp::Status::InvalidRequest))
+                {
+                    return;
+                }
+
+                continue;
+            }
+
+            auto response = QueueGeneration(server, request.header);
+            if (ikp::SendFrame(socket, response) != ikp::IoResult::Ok)
+            {
+                return;
+            }
+        }
+    }
+
+    bool ExecuteJob(
+        SOCKET socket, ServerState& server, std::uint32_t workerId, Job& job)
+    {
+        const auto& assignment = job.assignment.header;
+        ikp::Message result;
+
+        const bool received =
+            ikp::SendFrame(socket, job.assignment) == ikp::IoResult::Ok &&
+            ikp::ReceiveFrame(socket, result) == ikp::IoResult::Ok;
+
+        const bool valid = received &&
+            result.header.type == ikp::MessageType::WorkerResult &&
+            result.header.requestId == assignment.requestId &&
+            result.header.entityId == assignment.entityId &&
+            (result.header.status != ikp::Status::Ok ||
+                (result.header.width == assignment.width &&
+                    result.header.height == assignment.height));
+
+        std::lock_guard<std::mutex> lock(server.mutex);
+
+        if (valid && result.header.status == ikp::Status::Ok)
+        {
+            *server.imageOwners.Find(assignment.entityId) = workerId;
+        }
+        else
+        {
+            server.imageOwners.Erase(assignment.entityId);
+        }
+
+        if (!valid)
+        {
+            CompleteJob(job, MakeResponse(assignment,
+                ikp::MessageType::ImageResponse, ikp::Status::WorkerUnavailable));
+            return false;
+        }
+
+        result.header.type = ikp::MessageType::ImageResponse;
+        CompleteJob(job, std::move(result));
+        return true;
+    }
+
+    void HandleWorker(SOCKET socket, const ikp::Message& first, ServerState& server)
+    {
+        const auto id = first.header.entityId;
+        if (id == 0)
+        {
+            SendResponse(socket, first.header, ikp::MessageType::WorkerResponse,
+                ikp::Status::InvalidRequest);
+            return;
+        }
+
+        WorkerRegistration registration(server, id);
+        const auto status = registration.Register(socket)
+            ? ikp::Status::Ok : ikp::Status::DuplicateId;
+
+        if (!SendResponse(socket, first.header, ikp::MessageType::WorkerResponse, status) ||
+            status != ikp::Status::Ok)
+        {
+            return;
+        }
+
+        for (;;)
+        {
+            timeval timeout{};
+            timeout.tv_usec = 100000;
+            const int ready = WaitForInput(socket, &timeout);
+
+            if (ready == SOCKET_ERROR)
+            {
                 return;
             }
 
-            if (request.header.type == ikp::MessageType::UnregisterWorker &&
-                request.header.entityId == workerId)
+            if (ready > 0)
             {
-                registration.Remove("unregistered");
-                SendResponse(socket, request, ikp::MessageType::WorkerResponse,
-                    ikp::Status::Ok);
-                return;
+                ikp::Message message;
+                if (ikp::ReceiveFrame(socket, message) != ikp::IoResult::Ok)
+                {
+                    return;
+                }
+
+                if (message.header.type == ikp::MessageType::UnregisterWorker &&
+                    message.header.entityId == id)
+                {
+                    registration.Remove("unregistered");
+                    SendResponse(socket, message.header,
+                        ikp::MessageType::WorkerResponse, ikp::Status::Ok);
+                    return;
+                }
+
+                SendResponse(socket, message.header,
+                    ikp::MessageType::WorkerResponse, ikp::Status::InvalidRequest);
+                continue;
             }
 
-            if (!SendResponse(socket, request, ikp::MessageType::WorkerResponse,
-                ikp::Status::InvalidRequest))
+            std::shared_ptr<Job> job;
+            {
+                std::lock_guard<std::mutex> lock(server.mutex);
+                server.jobs.TryPop(job);
+            }
+
+            if (job && !ExecuteJob(socket, server, id, *job))
             {
                 return;
             }
@@ -261,42 +386,33 @@ namespace
         try
         {
             const auto socket = connection.Get();
-            if (!SetRequestTimeouts(socket))
+            if (!SetTimeouts(socket))
             {
                 return;
             }
 
-            ikp::Message request;
-            const auto received = ikp::ReceiveFrame(socket, request);
-
-            if (received == ikp::IoResult::Closed)
+            ikp::Message first;
+            if (ikp::ReceiveFrame(socket, first) != ikp::IoResult::Ok)
             {
                 return;
             }
 
-            if (received != ikp::IoResult::Ok)
-            {
-                std::cerr << "Could not receive the first request frame.\n";
-                return;
-            }
-
-            switch (request.header.type)
+            switch (first.header.type)
             {
             case ikp::MessageType::Login:
-                HandleLogin(socket, request);
+                HandleClient(socket, first, *server);
                 break;
 
             case ikp::MessageType::RegisterWorker:
-                HandleWorkerConnection(socket, request, *server);
+                HandleWorker(socket, first, *server);
                 break;
 
             case ikp::MessageType::UnregisterWorker:
-                SendResponse(socket, request, ikp::MessageType::WorkerResponse,
+                SendResponse(socket, first.header, ikp::MessageType::WorkerResponse,
                     ikp::Status::InvalidRequest);
                 break;
 
             default:
-                std::cerr << "Unsupported first message type.\n";
                 break;
             }
         }
@@ -310,16 +426,14 @@ namespace
 int main()
 {
     const auto server = std::make_shared<ServerState>();
-
     if (server->winsock.Error() != 0)
     {
-        std::cerr << "WSAStartup failed. Winsock error: "
-            << server->winsock.Error() << '\n';
+        std::cerr << "WSAStartup failed. Error: " << server->winsock.Error() << '\n';
         return 1;
     }
 
     const SocketHandle listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-    if (!listener.IsValid())
+    if (listener.Get() == INVALID_SOCKET)
     {
         LogSocketError("socket");
         return 1;
@@ -350,7 +464,7 @@ int main()
     {
         SocketHandle connection(accept(listener.Get(), nullptr, nullptr));
 
-        if (!connection.IsValid())
+        if (connection.Get() == INVALID_SOCKET)
         {
             LogSocketError("accept");
             return 1;
