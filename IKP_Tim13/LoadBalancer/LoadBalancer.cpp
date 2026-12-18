@@ -2,12 +2,14 @@
 #include "../Common/FifoQueue.h"
 #include "../Common/IdTable.h"
 #include "TaskPool.h"
+#include "ServerShutdown.h"
 
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <memory>
@@ -27,11 +29,6 @@ namespace
     public:
         explicit SocketHandle(SOCKET socket) noexcept : socket_(socket)
         {
-        }
-
-        SocketHandle(SocketHandle&& other) noexcept : socket_(other.socket_)
-        {
-            other.socket_ = INVALID_SOCKET;
         }
 
         SocketHandle(const SocketHandle&) = delete;
@@ -83,7 +80,7 @@ namespace
     {
         ikp::WinsockSession winsock;
 
-        // The same mutex protects the registry, queues and Worker state.
+        // Protects the registry, request queues and Worker state.
         std::mutex mutex;
         ikp::IdTable<std::shared_ptr<WorkerState>> workers;
         ikp::IdTable<ImageOwner> imageOwners;
@@ -138,6 +135,11 @@ namespace
             }
 
             server.schedulingRequested = false;
+
+            if (ikp::ConsoleStop::Requested())
+            {
+                continue;
+            }
 
             for (auto* worker = server.firstWorker; worker != nullptr;
                 worker = worker->next)
@@ -355,11 +357,25 @@ namespace
 
     int WaitForInput(SOCKET socket, timeval* timeout)
     {
-        fd_set readable;
-        FD_ZERO(&readable);
-        FD_SET(socket, &readable);
+        while (!ikp::ConsoleStop::Requested())
+        {
+            fd_set readable;
+            FD_ZERO(&readable);
+            FD_SET(socket, &readable);
 
-        return select(0, &readable, nullptr, nullptr, timeout);
+            timeval idlePoll{};
+            idlePoll.tv_usec = 200000;
+
+            const int ready = select(
+                0, &readable, nullptr, nullptr, timeout ? timeout : &idlePoll);
+
+            if (ready != 0 || timeout != nullptr)
+            {
+                return ready;
+            }
+        }
+
+        return 0;
     }
 
     ikp::Status CheckLogin(const ikp::Message& request)
@@ -383,7 +399,7 @@ namespace
         std::lock_guard<std::mutex> lock(server.mutex);
         const auto imageId = job->assignment.header.entityId;
 
-        if (server.workers.Size() == 0)
+        if (ikp::ConsoleStop::Requested() || server.workers.Size() == 0)
         {
             return ikp::Status::WorkerUnavailable;
         }
@@ -420,6 +436,12 @@ namespace
     ikp::Status QueueRetrieval(ServerState& server, const std::shared_ptr<Job>& job)
     {
         std::lock_guard<std::mutex> lock(server.mutex);
+
+        if (ikp::ConsoleStop::Requested())
+        {
+            return ikp::Status::WorkerUnavailable;
+        }
+
         const auto imageId = job->assignment.header.entityId;
         const auto* owner = server.imageOwners.Find(imageId);
 
@@ -582,7 +604,8 @@ namespace
         WorkerRegistration& registration,
         const std::shared_ptr<Job>& job)
     {
-        if (ikp::SendFrame(socket, job->assignment) != ikp::IoResult::Ok)
+        if (ikp::ConsoleStop::Requested() ||
+            ikp::SendFrame(socket, job->assignment) != ikp::IoResult::Ok)
         {
             HandleFailedAssignment(server, job);
             return false;
@@ -632,13 +655,13 @@ namespace
 
         registration.MarkReady();
 
-        for (;;)
+        while (!ikp::ConsoleStop::Requested())
         {
             timeval timeout{};
             timeout.tv_usec = 100000;
 
             const int ready = WaitForInput(socket, &timeout);
-            if (ready == SOCKET_ERROR)
+            if (ready == SOCKET_ERROR || ikp::ConsoleStop::Requested())
             {
                 return;
             }
@@ -693,15 +716,11 @@ namespace
         }
     }
 
-    void HandleConnection(
-        SocketHandle connection,
-        std::shared_ptr<ServerState> server)
+    void HandleConnection(SOCKET socket, ServerState& server)
     {
         try
         {
-            const auto socket = connection.Get();
-
-            if (!SetTimeouts(socket))
+            if (ikp::ConsoleStop::Requested() || !SetTimeouts(socket))
             {
                 return;
             }
@@ -715,11 +734,11 @@ namespace
             switch (first.header.type)
             {
             case ikp::MessageType::Login:
-                HandleClient(socket, first, *server);
+                HandleClient(socket, first, server);
                 break;
 
             case ikp::MessageType::RegisterWorker:
-                HandleWorker(socket, first, *server);
+                HandleWorker(socket, first, server);
                 break;
 
             case ikp::MessageType::UnregisterWorker:
@@ -742,67 +761,105 @@ int main()
 {
     try
     {
-        const auto server = std::make_shared<ServerState>();
-        if (server->winsock.Error() != 0)
+        const ikp::ConsoleStop consoleStop;
+        if (!consoleStop.Installed())
         {
-            std::cerr << "WSAStartup failed. Error: "
-                << server->winsock.Error() << '\n';
+            std::cerr << "Could not install the Ctrl+C handler. Error: "
+                << GetLastError() << '\n';
             return 1;
         }
 
-        const SocketHandle listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-        if (listener.Get() == INVALID_SOCKET)
+        int exitCode = 0;
+
         {
-            LogSocketError("socket");
-            return 1;
-        }
-
-        sockaddr_in address{};
-        address.sin_family = AF_INET;
-        address.sin_port = htons(ikp::LoadBalancerPort);
-        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-        if (bind(listener.Get(), reinterpret_cast<const sockaddr*>(&address),
-            static_cast<int>(sizeof(address))) == SOCKET_ERROR)
-        {
-            LogSocketError("bind");
-            return 1;
-        }
-
-        if (listen(listener.Get(), SOMAXCONN) == SOCKET_ERROR)
-        {
-            LogSocketError("listen");
-            return 1;
-        }
-
-        server->scheduler = std::thread(RunScheduler, std::ref(*server));
-
-        std::cout << "LoadBalancer listening on 127.0.0.1:"
-            << ikp::LoadBalancerPort << '\n';
-        std::cout << "Scheduler threads: 1, result receiver threads: "
-            << ResultThreadCount << ", response sender threads: 1\n";
-
-        for (;;)
-        {
-            SocketHandle connection(accept(listener.Get(), nullptr, nullptr));
-
-            if (connection.Get() == INVALID_SOCKET)
+            ServerState server;
+            if (server.winsock.Error() != 0)
             {
-                LogSocketError("accept");
+                std::cerr << "WSAStartup failed. Error: "
+                    << server.winsock.Error() << '\n';
                 return 1;
             }
 
-            try
+            // Destruction closes the listener, waits for connections,
+            // and then stops the scheduler and task pools.
+            ikp::ConnectionGroup connections;
+
+            const SocketHandle listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+            if (listener.Get() == INVALID_SOCKET)
             {
-                std::thread handler(HandleConnection, std::move(connection), server);
-                handler.detach();
+                LogSocketError("socket");
+                return 1;
             }
-            catch (const std::exception& error)
+
+            sockaddr_in address{};
+            address.sin_family = AF_INET;
+            address.sin_port = htons(ikp::LoadBalancerPort);
+            address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+            if (bind(listener.Get(), reinterpret_cast<const sockaddr*>(&address),
+                static_cast<int>(sizeof(address))) == SOCKET_ERROR)
             {
-                std::cerr << "Could not start connection handler: "
-                    << error.what() << '\n';
+                LogSocketError("bind");
+                return 1;
             }
+
+            if (listen(listener.Get(), SOMAXCONN) == SOCKET_ERROR)
+            {
+                LogSocketError("listen");
+                return 1;
+            }
+
+            server.scheduler = std::thread(RunScheduler, std::ref(server));
+
+            std::cout << "LoadBalancer listening on 127.0.0.1:"
+                << ikp::LoadBalancerPort << '\n';
+            std::cout << "Scheduler threads: 1, result receiver threads: "
+                << ResultThreadCount << ", response sender threads: 1\n";
+            std::cout << "Press Ctrl+C to stop LoadBalancer.\n";
+
+            while (!ikp::ConsoleStop::Requested())
+            {
+                const int ready = WaitForInput(listener.Get(), nullptr);
+
+                if (ikp::ConsoleStop::Requested())
+                {
+                    break;
+                }
+
+                if (ready == SOCKET_ERROR)
+                {
+                    LogSocketError("select");
+                    exitCode = 1;
+                    break;
+                }
+
+                const SOCKET connection = accept(listener.Get(), nullptr, nullptr);
+                if (connection == INVALID_SOCKET)
+                {
+                    LogSocketError("accept");
+                    exitCode = 1;
+                    break;
+                }
+
+                try
+                {
+                    connections.Start(connection, [&server](SOCKET socket)
+                        {
+                            HandleConnection(socket, server);
+                        });
+                }
+                catch (const std::exception& error)
+                {
+                    std::cerr << "Could not start connection handler: "
+                        << error.what() << '\n';
+                }
+            }
+
+            std::cout << "LoadBalancer stopping. Closing connections...\n";
         }
+
+        std::cout << "LoadBalancer stopped.\n";
+        return exitCode;
     }
     catch (const std::exception& error)
     {
