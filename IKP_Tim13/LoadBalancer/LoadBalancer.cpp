@@ -3,6 +3,8 @@
 #include "../Common/IdTable.h"
 #include "TaskPool.h"
 
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -61,7 +63,13 @@ namespace
 
     struct WorkerState
     {
+        std::uint32_t id = 0;
         bool connected = true;
+        bool ready = false;
+        bool busy = false;
+
+        WorkerState* next = nullptr;
+        std::shared_ptr<Job> assigned;
         ikp::FifoQueue<std::shared_ptr<Job>> retrievals;
     };
 
@@ -74,15 +82,90 @@ namespace
     struct ServerState
     {
         ikp::WinsockSession winsock;
+
+        // The same mutex protects the registry, queues and Worker state.
         std::mutex mutex;
         ikp::IdTable<std::shared_ptr<WorkerState>> workers;
         ikp::IdTable<ImageOwner> imageOwners;
-        ikp::FifoQueue<std::shared_ptr<Job>> jobs;
+        ikp::FifoQueue<std::shared_ptr<Job>> generations;
+        WorkerState* firstWorker = nullptr;
 
-        // The response sender outlives the result receivers.
         ikp::TaskPool<1> responseSender;
         ikp::TaskPool<ResultThreadCount> resultReceivers;
+
+        std::condition_variable schedulerWake;
+        bool schedulingRequested = false;
+        bool stoppingScheduler = false;
+        std::thread scheduler;
+
+        ~ServerState()
+        {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                stoppingScheduler = true;
+            }
+
+            schedulerWake.notify_one();
+
+            if (scheduler.joinable())
+            {
+                scheduler.join();
+            }
+        }
     };
+
+    // The caller holds server.mutex.
+    void RequestScheduling(ServerState& server)
+    {
+        server.schedulingRequested = true;
+        server.schedulerWake.notify_one();
+    }
+
+    void RunScheduler(ServerState& server)
+    {
+        for (;;)
+        {
+            std::unique_lock<std::mutex> lock(server.mutex);
+
+            server.schedulerWake.wait(lock, [&server]
+                {
+                    return server.stoppingScheduler || server.schedulingRequested;
+                });
+
+            if (server.stoppingScheduler)
+            {
+                return;
+            }
+
+            server.schedulingRequested = false;
+
+            for (auto* worker = server.firstWorker; worker != nullptr;
+                worker = worker->next)
+            {
+                if (!worker->ready || worker->busy)
+                {
+                    continue;
+                }
+
+                std::shared_ptr<Job> job;
+                if (!worker->retrievals.TryPop(job) &&
+                    !server.generations.TryPop(job))
+                {
+                    continue;
+                }
+
+                worker->busy = true;
+                worker->assigned = std::move(job);
+
+                const auto& request = worker->assigned->assignment.header;
+                std::cout << "TS assigned "
+                    << (request.type == ikp::MessageType::AssignGenerate
+                        ? "generation" : "retrieval")
+                    << " of image " << request.entityId
+                    << " to Worker " << worker->id << '\n';
+            }
+        }
+    }
 
     ikp::Message MakeResponse(
         const ikp::MessageHeader& request,
@@ -146,6 +229,8 @@ namespace
         bool Register()
         {
             auto worker = std::make_shared<WorkerState>();
+            worker->id = id_;
+
             std::lock_guard<std::mutex> lock(server_.mutex);
 
             if (!server_.workers.Insert(id_, worker))
@@ -153,7 +238,10 @@ namespace
                 return false;
             }
 
+            worker->next = server_.firstWorker;
+            server_.firstWorker = worker.get();
             worker_ = std::move(worker);
+
             std::cout << "Worker " << id_ << " registered, active workers: "
                 << server_.workers.Size() << '\n';
             return true;
@@ -162,6 +250,13 @@ namespace
         const std::shared_ptr<WorkerState>& State() const noexcept
         {
             return worker_;
+        }
+
+        void MarkReady()
+        {
+            std::lock_guard<std::mutex> lock(server_.mutex);
+            worker_->ready = true;
+            RequestScheduling(server_);
         }
 
         void Remove(const char* reason)
@@ -173,10 +268,33 @@ namespace
 
             std::lock_guard<std::mutex> lock(server_.mutex);
             worker_->connected = false;
+
+            auto link = &server_.firstWorker;
+            while (*link != nullptr && *link != worker_.get())
+            {
+                link = &(*link)->next;
+            }
+
+            if (*link != nullptr)
+            {
+                *link = worker_->next;
+            }
+
             server_.workers.Erase(id_);
 
-            std::shared_ptr<Job> job;
+            if (worker_->assigned)
+            {
+                auto job = std::move(worker_->assigned);
 
+                if (job->assignment.header.type == ikp::MessageType::AssignGenerate)
+                {
+                    server_.imageOwners.Erase(job->assignment.header.entityId);
+                }
+
+                FailJob(server_, job);
+            }
+
+            std::shared_ptr<Job> job;
             while (worker_->retrievals.TryPop(job))
             {
                 FailJob(server_, job);
@@ -184,7 +302,7 @@ namespace
 
             if (server_.workers.Size() == 0)
             {
-                while (server_.jobs.TryPop(job))
+                while (server_.generations.TryPop(job))
                 {
                     server_.imageOwners.Erase(job->assignment.header.entityId);
                     FailJob(server_, job);
@@ -192,6 +310,8 @@ namespace
             }
 
             worker_.reset();
+            RequestScheduling(server_);
+
             std::cout << "Worker " << id_ << ' ' << reason
                 << ", active workers: " << server_.workers.Size() << '\n';
         }
@@ -272,6 +392,7 @@ namespace
         if (existing != nullptr)
         {
             const auto worker = existing->worker.lock();
+
             if (existing->pending || (worker && worker->connected))
             {
                 return ikp::Status::DuplicateId;
@@ -284,7 +405,7 @@ namespace
 
         try
         {
-            server.jobs.Push(job);
+            server.generations.Push(job);
         }
         catch (...)
         {
@@ -292,6 +413,7 @@ namespace
             throw;
         }
 
+        RequestScheduling(server);
         return ikp::Status::Ok;
     }
 
@@ -319,6 +441,7 @@ namespace
         }
 
         worker->retrievals.Push(job);
+        RequestScheduling(server);
         return ikp::Status::Ok;
     }
 
@@ -372,7 +495,7 @@ namespace
                     request.header, ikp::MessageType::ImageResponse, status));
             }
 
-            // Keep the client socket open until TSP finishes sending.
+            // Keep the client socket alive until TSP finishes sending.
             if (!sent.get())
             {
                 return;
@@ -474,7 +597,6 @@ namespace
                         socket, server, workerId, registration, job);
                 });
 
-            // The pool owns the next read from this socket until it completes.
             return resultRead.get();
         }
         catch (const std::exception& error)
@@ -507,6 +629,8 @@ namespace
         {
             return;
         }
+
+        registration.MarkReady();
 
         for (;;)
         {
@@ -548,16 +672,23 @@ namespace
             std::shared_ptr<Job> job;
             {
                 std::lock_guard<std::mutex> lock(server.mutex);
-
-                if (!registration.State()->retrievals.TryPop(job))
-                {
-                    server.jobs.TryPop(job);
-                }
+                job = std::move(registration.State()->assigned);
             }
 
-            if (job && !ExecuteJob(socket, server, id, registration, job))
+            if (!job)
+            {
+                continue;
+            }
+
+            if (!ExecuteJob(socket, server, id, registration, job))
             {
                 return;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(server.mutex);
+                registration.State()->busy = false;
+                RequestScheduling(server);
             }
         }
     }
@@ -644,10 +775,12 @@ int main()
             return 1;
         }
 
+        server->scheduler = std::thread(RunScheduler, std::ref(*server));
+
         std::cout << "LoadBalancer listening on 127.0.0.1:"
             << ikp::LoadBalancerPort << '\n';
-        std::cout << "Result receiver threads: " << ResultThreadCount
-            << ", response sender threads: 1\n";
+        std::cout << "Scheduler threads: 1, result receiver threads: "
+            << ResultThreadCount << ", response sender threads: 1\n";
 
         for (;;)
         {
