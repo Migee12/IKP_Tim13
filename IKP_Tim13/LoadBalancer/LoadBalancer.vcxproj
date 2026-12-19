@@ -130,6 +130,10 @@
       <Project>{d3718861-af3f-4975-bd5a-c6f5e6cab24c}</Project>
     </ProjectReference>
   </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="ServerShutdown.h" />
+    <ClInclude Include="TaskPool.h" />
+  </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
