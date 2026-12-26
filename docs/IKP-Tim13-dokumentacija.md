@@ -112,11 +112,47 @@ U konfiguraciji Release x64, Visual Studio CPU Usage snimao je LoadBalancer dok 
 
 Dva najzastupljenija unosa iz modula ws2_32.dll zajedno čine 48,24% prikazanih CPU uzoraka. Adrese u izveštaju nisu razrešene do naziva funkcija. Grafikon prikazuje nisko opterećenje u odnosu na ukupni kapacitet procesora. Profil CPU-a ne meri ukupno vreme koje su niti provele čekajući na mreži, pa iz njega nije moguće utvrditi uzrok ukupnog trajanja testa.
 
+### Stres test 1 — Više istovremenih klijentskih veza
+
+Skripta [Test-IkpConcurrency.ps1](../tests/Test-IkpConcurrency.ps1) slala je zahteve za generisanje slika 8 × 8 u konfiguraciji Release x64 sa dva Worker-a. Svaka tura slala je do jednog zahteva po vezi pre čitanja odgovora. Procesi su ponovo pokrenuti između serija. Vreme je mereno posle prijave i uključuje proveru svakog odgovora i svih piksela.
+
+| Serija | Klijentske veze | Poslato | Provereno | Vreme (s) | Zahteva/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kratka provera | 4 | 24 | 24 | 1,269 | 18,91 |
+| Puna serija | 4 | 1.000 | 1.000 | 53,545 | 18,68 |
+| Puna serija | 16 | 1.000 | 1.000 | 53,629 | 18,65 |
+| Puna serija uz PerfView | 16 | 1.000 | 1.000 | 54,051 | 18,50 |
+
+Povećanje sa 4 na 16 klijentskih veza u ovoj postavci nije primetno promenilo propusnost. To je rezultat za konkretno opterećenje sa dva Worker-a i slanjem u turama. U zasebnom ponavljanju sa PerfView-om snimljen je ETW trag i analiziran prikaz **Thread Time Stacks** filtriran na LoadBalancer. Za dve pregledane niti zabeleženo je 719 ms i 685 ms CPU vremena tokom prikazanog intervala od oko 58,7 s. Prikaz je beležio i intervale čekanja, a dostupni simboli nisu omogućili identifikaciju konkretne funkcije za svako čekanje. [4]
+
+### Stres test 2 — Ponovljene konekcije i resursi
+
+Skripta [Test-IkpResources.ps1](../tests/Test-IkpResources.ps1) generisala je dve slike 8 × 8 i sačuvala njihove očekivane piksele. Posle zagrevanja od 20 sesija izvršeno je pet ciklusa po 100 sesija. U svakoj sesiji klijent je otvorio TCP vezu, prijavio se, preuzeo jednu od te dve slike, proverio piksele i zatvorio vezu. Skladište slika je ostalo fiksno tokom merenih ciklusa. Potvrđeno je svih 500 preuzimanja.
+
+PowerShell je posle zagrevanja i po završetku svakog ciklusa zabeležio broj otvorenih handle-ova i privatnu memoriju svih procesa. U osnovnom izvođenju, bez aktivnog profilera, rezultati su bili:
+
+| Proces | Handle-ovi u svih šest merenja | Privatna memorija posle zagrevanja (B) | Privatna memorija posle 500 sesija (B) |
+| --- | ---: | ---: | ---: |
+| LoadBalancer | 91 | 1.073.152 | 1.073.152 |
+| Worker, PID 8856 | 69 | 770.048 | 675.840 |
+| Worker, PID 20640 | 69 | 774.144 | 675.840 |
+
+U zasebnom ponavljanju istog scenarija analiziran je nativni heap LoadBalancer-a pomoću **Visual Studio Memory Usage**. Početna tačka je snimak #2, posle zagrevanja, a završna tačka je snimak #3, posle svih 500 sesija.
+
+| Merenje heap-a LB-a | Snimak #2 | Snimak #3 | Razlika |
+| --- | ---: | ---: | ---: |
+| Broj alokacija | 513 | 503 | −10 |
+| Veličina heap-a | 132,13 KB | 128,74 KB | −3,39 KB |
+
+U profilisanom ponavljanju LB je imao 83 handle-a, a svaki Worker 69, bez promene između šest merenja. U ovom scenariju nije uočen rast heap-a LB-a niti broja otvorenih handle-ova kod tri procesa. Nalaz se odnosi na posmatrano opterećenje i interval merenja. [4]
+
 ## 5. Zaključak
 
 Provereni su dinamička dodela poslova, čuvanje slike kod Worker-a koji ju je napravio, čekanje zauzetog vlasnika i gašenje sa aktivnim i čekajućim zahtevom. U velikom testu obrađeni su svi zahtevi i potvrđen je sadržaj svake slike.
 
 U dva Debug testa brzina je bila slična, 18,62 i 18,21 zahteva/s. To opisuje konkretno opterećenje sa četiri veze, dva Worker-a i malim slikama. Release profil je zasebno merenje sa profilerom i drugačijom konfiguracijom, pa iz ove tri brojke ne možemo izdvojiti uticaj build konfiguracije ili odrediti maksimalnu propusnost.
+
+Dve serije sa 1.000 zahteva pokazale su sličnu propusnost pri 4 i 16 klijentskih veza. Test ponovljenih konekcija pokazao je stabilan broj handle-ova i manji završni heap LB-a nakon 500 proverenih sesija.
 
 ## 6. Potencijalna unapređenja
 
@@ -126,7 +162,7 @@ Izmeriti skaliranje sa različitim brojem klijenata, Worker-a i niti za prijem r
 
 Uvesti automatsko uklanjanje zastarelih zapisa vlasništva i ograničenje memorije za skladište slika. Worker trenutno čuva generisane slike u memoriji do gašenja, pa obim skladišta zavisi od broja i dimenzija slika.
 
-Proširiti provere dugotrajnog rada. Ponavljanje istog skupa zahteva uz merenje zauzeća memorije i broja otvorenih handle-ova omogućilo bi procenu stabilnosti resursa. Dodatni stres scenariji i izveštaji alata UMDH, PerfView i WinDbg ostavljeni su za dopunu.
+Proširiti provere stabilnosti resursa dužim ciklusima i većim fiksnim skupom slika. Dopunska analiza može uključiti UMDH izveštaj razlike heap alokacija i pregled tipova otvorenih handle-ova u WinDbg-u.
 
 ### Izvori i evidencija
 
@@ -135,3 +171,5 @@ Proširiti provere dugotrajnog rada. Ponavljanje istog skupa zahteva uz merenje 
 [2] Kriterijumi bodovanja odbrane projekta po stavkama i smernice „Format dokumentacije”, dostavljene uz zadatak.
 
 [3] PowerShell ispisi funkcionalnih i opterećujućih testova i Visual Studio CPU Usage izveštaj, decembar 2026.
+
+[4] PowerShell ispisi dva stres testa, CSV merenja resursa, PerfView Thread Time Stacks i Visual Studio Memory Usage snimci, decembar 2026.
